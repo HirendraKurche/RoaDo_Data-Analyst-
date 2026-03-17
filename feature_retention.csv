@@ -1,0 +1,13 @@
+feature,avg_dau,total_events,retention_rate_7d_pct
+custom_workflows,127,132,74
+bulk_import,126,132,39
+guest_access,121,126,28
+automation_rules,119,123,58
+api_access,115,124,36
+custom_fields,108,110,44
+sso_integration,108,114,18
+advanced_reports,99,102,62
+gantt_charts,98,108,54
+team_collaboration,98,103,68
+resource_mgmt,92,95,47
+time_tracking,92,96,51

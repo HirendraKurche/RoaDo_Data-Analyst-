@@ -385,36 +385,81 @@ ORDER BY c.tier, c.month_start;
 
 -- ============================================================================
 -- Q5: ADVANCED DUPLICATE DETECTION
--- Identify potential duplicate customer accounts based on:
---   1. Similar company names (fuzzy match via trigram or normalized comparison)
---   2. Same email domain
---   3. Overlapping team members (shared email domains or matching member names)
 -- ============================================================================
--- Logic:
---   • Normalize company names: lowercase, strip spaces/punctuation.
---   • Extract email domain from contact_email.
---   • Two customers are "potential duplicates" if they share ≥2 of:
---       a) Normalized company name similarity (Levenshtein distance ≤ 3 on
---          the normalized name, or one name contains the other)
---       b) Same email domain
---       c) Overlapping team members (≥1 team member with the same email domain
---          across both accounts)
---   • We output a confidence score (how many signals matched: 1–3).
+-- GOAL: Find customer accounts that may be duplicates of each other by
+--       comparing three independent signals. If ≥2 signals match for a
+--       pair of customers, we flag them as a potential duplicate.
 --
---   NOTE: For full trigram similarity, enable pg_trgm extension:
---     CREATE EXTENSION IF NOT EXISTS pg_trgm;
---     CREATE INDEX ON customers USING gin(lower(company_name) gin_trgm_ops);
---   The below LIKE-based containment check will be slow on large tables without
---   pg_trgm. The extension enables index-backed similarity searches.
+-- ───────────────────────────────────────────────────────────────────────
+-- THE THREE MATCHING SIGNALS
+-- ───────────────────────────────────────────────────────────────────────
+--
+-- SIGNAL 1 — SIMILAR COMPANY NAME (name_match)
+--   How:   Normalize both names (lowercase → strip whitespace, hyphens,
+--          dots → remove common legal suffixes like Inc, LLC, Ltd, Corp).
+--          Then check if:
+--            • The two normalized names are IDENTICAL, OR
+--            • One name fully CONTAINS the other (LIKE '%name%')
+--              Example: "nimbus" and "nimbusai" → match (nimbus ⊂ nimbusai)
+--   Why:   Catches "Nimbus AI, Inc." vs "nimbus ai" vs "NimbusAI LLC" —
+--          common when the same company registers multiple accounts with
+--          slightly different name formatting.
+--
+-- SIGNAL 2 — SAME EMAIL DOMAIN (domain_match)
+--   How:   Extract the domain from each customer's contact_email
+--          (SPLIT_PART on '@'). Two customers match if their domains
+--          are the same.
+--   Filter: Generic email providers (gmail.com, yahoo.com, hotmail.com,
+--          outlook.com, protonmail.com) are EXCLUDED. Two customers
+--          sharing @gmail.com is not meaningful; two sharing
+--          @acmecorp.com is a strong signal.
+--   Why:   If two "different" customer accounts both use @samecorp.com,
+--          they likely belong to the same organization.
+--
+-- SIGNAL 3 — OVERLAPPING TEAM MEMBERS (team_overlap)
+--   How:   For each customer, collect all DISTINCT email domains from
+--          their team_members table (the individual user accounts under
+--          that customer). Then check if the two customers share at
+--          least one non-generic email domain across their teams.
+--          This uses UNNEST + ANY to intersect the two domain arrays.
+--   Filter: Same generic-domain exclusion list as Signal 2.
+--   Why:   Even if two accounts have different company names and
+--          different contact emails, having team members with the same
+--          corporate email domain (e.g., both accounts have users
+--          @acmecorp.com) strongly suggests they are the same org.
+--
+-- ───────────────────────────────────────────────────────────────────────
+-- SCORING & THRESHOLDS
+-- ───────────────────────────────────────────────────────────────────────
+--   • Each signal contributes 1 point → confidence_score = 1, 2, or 3.
+--   • Only pairs with confidence_score ≥ 2 are returned (require at
+--     least two independent signals to avoid false positives).
+--   • The match_reasons column lists which signals fired for easy triage.
+--
+-- ───────────────────────────────────────────────────────────────────────
+-- PERFORMANCE NOTES
+-- ───────────────────────────────────────────────────────────────────────
+--   • Self-join uses c1.customer_id < c2.customer_id to compare each
+--     pair exactly once (avoids A↔B and B↔A duplicates).
+--   • A WHERE pre-filter on the self-join ensures only pairs with at
+--     least one potential name or domain match enter the comparison —
+--     this avoids a full Cartesian product (~1200² = 1.4M pairs).
+--   • For production-scale use, enable pg_trgm for index-backed
+--     fuzzy matching:
+--       CREATE EXTENSION IF NOT EXISTS pg_trgm;
+--       CREATE INDEX ON customers USING gin(lower(company_name) gin_trgm_ops);
 -- ============================================================================
 
+-- ─── CTE 1: Normalize customer data for comparison ─────────────────────
 WITH customer_normalized AS (
-    -- Normalize company names and extract email domains
     SELECT
         customer_id,
         company_name,
         contact_email,
-        -- Normalize: lowercase, remove spaces, hyphens, and common suffixes
+        -- Normalize company name in two steps:
+        --   Step A: TRIM whitespace, then remove spaces/hyphens/dots/underscores
+        --   Step B: Strip common legal suffixes (case-insensitive)
+        --   Result: "Nimbus AI, Inc." → "nimbusai", "nimbus-ai LLC" → "nimbusai"
         LOWER(
             REGEXP_REPLACE(
                 REGEXP_REPLACE(TRIM(company_name), '[\s\-\_\.]', '', 'g'),
@@ -423,12 +468,18 @@ WITH customer_normalized AS (
                 'i'
             )
         )                                                           AS name_normalized,
+        -- Extract email domain: "jane@acmecorp.com" → "acmecorp.com"
         LOWER(SPLIT_PART(contact_email, '@', 2))                    AS email_domain
     FROM customers
     WHERE company_name IS NOT NULL AND company_name <> ''
 ),
+
+-- ─── CTE 2: Collect each customer's team members' email domains ────────
+-- This powers Signal 3 (team member overlap). We aggregate all distinct
+-- email domains used by the team_members under each customer account.
+-- Example: customer_id=42 has team members with emails @acme.com,
+--          @gmail.com → team_email_domains = {'acme.com','gmail.com'}
 member_domains AS (
-    -- Collect distinct email domains per customer from team_members
     SELECT
         customer_id,
         ARRAY_AGG(DISTINCT LOWER(SPLIT_PART(email, '@', 2)))
@@ -436,7 +487,14 @@ member_domains AS (
     FROM team_members
     GROUP BY customer_id
 ),
--- Self-join to compare each pair of customers (c1.id < c2.id to avoid duplication)
+
+-- ─── CTE 3: Self-join to produce and evaluate every candidate pair ─────
+-- We join customer_normalized to itself (c1 × c2) with the constraint
+-- c1.customer_id < c2.customer_id so each pair appears exactly once.
+-- LEFT JOINs to member_domains bring in team email arrays for Signal 3.
+--
+-- The WHERE pre-filter keeps only pairs where at least one name or domain
+-- signal could potentially fire — this prevents a full Cartesian product.
 candidate_pairs AS (
     SELECT
         c1.customer_id       AS customer_id_a,
@@ -446,7 +504,13 @@ candidate_pairs AS (
         c2.company_name      AS company_name_b,
         c2.contact_email     AS email_b,
 
-        -- Signal 1: Name similarity (normalized name equals or one contains the other)
+        -- ┌─ SIGNAL 1: Company Name Similarity ─────────────────────────┐
+        -- │ Matches if normalized names are equal, or if one name       │
+        -- │ contains the other (substring match via LIKE).              │
+        -- │ Example matches:                                            │
+        -- │   "nimbusai" = "nimbusai"           → exact match           │
+        -- │   "nimbus" LIKE '%nimbus%ai'        → containment match     │
+        -- └─────────────────────────────────────────────────────────────┘
         CASE
             WHEN c1.name_normalized = c2.name_normalized               THEN TRUE
             WHEN c1.name_normalized LIKE '%' || c2.name_normalized || '%' THEN TRUE
@@ -454,7 +518,14 @@ candidate_pairs AS (
             ELSE FALSE
         END                                                          AS name_match,
 
-        -- Signal 2: Same email domain
+        -- ┌─ SIGNAL 2: Same Email Domain ───────────────────────────────┐
+        -- │ Compares the domain portion of each customer's              │
+        -- │ contact_email (e.g., "acmecorp.com").                       │
+        -- │ Generic providers like gmail.com are excluded — two         │
+        -- │ unrelated companies both using @gmail.com is not a signal.  │
+        -- │ A match here means both contacts use the same corporate     │
+        -- │ email domain, strongly suggesting they are the same org.    │
+        -- └─────────────────────────────────────────────────────────────┘
         (c1.email_domain = c2.email_domain
          AND c1.email_domain NOT IN (
              'gmail.com', 'yahoo.com', 'hotmail.com', 'outlook.com',
@@ -462,8 +533,16 @@ candidate_pairs AS (
              'corp.net', 'enterprise.com'
          ))                                                          AS domain_match,
 
-        -- Signal 3: Overlapping team member email domains
-        -- (shared non-generic domains between two customer's team members)
+        -- ┌─ SIGNAL 3: Shared Team Members (cross-account overlap) ────┐
+        -- │ Checks whether ANY non-generic email domain appears in     │
+        -- │ BOTH customer accounts' team_members tables.               │
+        -- │ How: UNNEST customer A's domain array, then check if each  │
+        -- │ domain is = ANY of customer B's domain array.              │
+        -- │ Example: Customer A has team@acme.com, Customer B also has │
+        -- │ dev@acme.com → shared domain "acme.com" → team_overlap.   │
+        -- │ Generic domains (gmail etc.) are excluded to avoid false   │
+        -- │ positives from personal email usage.                       │
+        -- └─────────────────────────────────────────────────────────────┘
         EXISTS (
             SELECT 1
             FROM UNNEST(m1.team_email_domains) d1
@@ -474,18 +553,24 @@ candidate_pairs AS (
                   'corp.net', 'enterprise.com'
               )
         )                                                            AS team_overlap
+
     FROM customer_normalized c1
     JOIN customer_normalized c2
-        ON c1.customer_id < c2.customer_id
+        ON c1.customer_id < c2.customer_id       -- each pair once (A,B not B,A)
     LEFT JOIN member_domains m1 ON m1.customer_id = c1.customer_id
     LEFT JOIN member_domains m2 ON m2.customer_id = c2.customer_id
     WHERE
-        -- Pre-filter: at least one signal must potentially match to avoid full cartesian
+        -- Pre-filter: skip pairs with zero chance of matching on name/domain
+        -- to avoid evaluating all 1200×1200 combinations
         c1.name_normalized = c2.name_normalized
         OR c1.email_domain = c2.email_domain
         OR (c1.name_normalized LIKE '%' || c2.name_normalized || '%')
         OR (c2.name_normalized LIKE '%' || c1.name_normalized || '%')
 )
+
+-- ─── Final output: only pairs where ≥2 signals fired ──────────────────
+-- confidence_score = count of TRUE signals (1–3)
+-- match_reasons    = human-readable list of which signals matched
 SELECT
     cp.customer_id_a,
     cp.company_name_a,
@@ -496,11 +581,11 @@ SELECT
     cp.name_match,
     cp.domain_match,
     cp.team_overlap,
-    -- Confidence score: number of matching signals (1–3)
+    -- Sum the three boolean signals → 0, 1, 2, or 3
     (CASE WHEN cp.name_match   THEN 1 ELSE 0 END
    + CASE WHEN cp.domain_match THEN 1 ELSE 0 END
    + CASE WHEN cp.team_overlap THEN 1 ELSE 0 END)                   AS confidence_score,
-    -- Human-readable match reasons
+    -- Readable list: e.g., "similar_company_name, shared_team_members"
     CONCAT_WS(', ',
         CASE WHEN cp.name_match   THEN 'similar_company_name' END,
         CASE WHEN cp.domain_match THEN 'same_email_domain'    END,
@@ -508,7 +593,8 @@ SELECT
     )                                                                AS match_reasons
 FROM candidate_pairs cp
 WHERE
-    -- Require at least 2 signals for a confident duplicate
+    -- Threshold: require at least 2 of 3 signals to reduce false positives.
+    -- A single-signal match (e.g., just same domain) is too weak on its own.
     (CASE WHEN cp.name_match   THEN 1 ELSE 0 END
    + CASE WHEN cp.domain_match THEN 1 ELSE 0 END
    + CASE WHEN cp.team_overlap THEN 1 ELSE 0 END) >= 2
